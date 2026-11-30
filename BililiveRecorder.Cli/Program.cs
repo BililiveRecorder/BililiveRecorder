@@ -43,6 +43,13 @@ namespace BililiveRecorder.Cli
     {
         private static int Main(string[] args)
         {
+            // 输出被重定向时（GUI 把日志写进 data/cli.log）统一用 UTF-8，
+            // 否则中文日志会按系统代码页写出，用编辑器打开就是乱码。
+            if (Console.IsOutputRedirected)
+            {
+                try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch (Exception) { }
+            }
+
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("BREC_SKIP_DISABLE_QUICK_EDIT")))
             {

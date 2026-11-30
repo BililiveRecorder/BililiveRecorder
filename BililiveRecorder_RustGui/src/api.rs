@@ -181,7 +181,9 @@ impl ApiClient {
     }
 
     pub fn add_room(&self, room_id: i64, auto_record: bool) -> Result<(), String> {
+        // 核心用的是 System.Text.Json 的 camelCase，写成 room_id 会直接 400
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Body { room_id: i64, auto_record: bool }
         let resp = self.req(reqwest::Method::POST, "/api/room")
             .json(&Body { room_id, auto_record })
@@ -221,5 +223,94 @@ impl ApiClient {
     pub fn health(&self) -> bool {
         self.req(reqwest::Method::GET, "/api/version").send()
             .map(|r| r.status().is_success()).unwrap_or(false)
+    }
+}
+
+/// 文件名模板测试的结果
+pub struct TemplateCheck {
+    pub ok: bool,
+    pub message: String,
+    pub relative: String,
+}
+
+impl ApiClient {
+    pub fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        let resp = self.req(reqwest::Method::GET, path).send().map_err(|e| e.to_string())?;
+        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        resp.json::<serde_json::Value>().map_err(|e| e.to_string())
+    }
+
+    pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let resp = self.req(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        if resp.content_length().unwrap_or(0) == 0 {
+            return Ok(serde_json::Value::Null);
+        }
+        resp.json::<serde_json::Value>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_global_config(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/api/config/global")
+    }
+
+    pub fn get_room_config(&self, room_id: i64) -> Result<serde_json::Value, String> {
+        self.get_json(&format!("/api/room/{room_id}/config"))
+    }
+
+    pub fn set_room_config(&self, room_id: i64, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json(&format!("/api/room/{room_id}/config"), body)
+    }
+
+    /// 只改自动录制开关
+    pub fn set_auto_record(&self, room_id: i64, on: bool) -> Result<(), String> {
+        self.set_room_config(room_id, &serde_json::json!({ "autoRecord": on })).map(|_| ())
+    }
+
+    pub fn get_default_config(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/api/config/default")
+    }
+
+    pub fn set_global_config(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/api/config/global", body)
+    }
+
+    /// 用一组示例数据试渲染文件名模板。核心要求 context.json 不能为空，
+    /// 否则它在 JSON 反序列化时会对空字符串调 JObject.Parse 直接 500。
+    pub fn generate_file_name(&self, template: &str) -> Result<TemplateCheck, String> {
+        let body = serde_json::json!({
+            "template": template,
+            "context": {
+                "roomId": 12345,
+                "shortId": 678,
+                "name": "测试主播",
+                "uid": 100000,
+                "title": "测试直播标题",
+                "areaParent": "虚拟主播",
+                "areaChild": "日常",
+                "partIndex": 1,
+                "qn": 10000,
+                "json": "{}"
+            }
+        });
+        let resp = self.post_json("/api/misc/generateFileName", &body)?;
+        let status = resp.get("status").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let relative = resp
+            .get("relativePath")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let error = resp
+            .get("errorMessage")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Ok(TemplateCheck {
+            ok: status == 0 && error.is_none(),
+            message: error.unwrap_or_default(),
+            relative,
+        })
     }
 }

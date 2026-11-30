@@ -1,12 +1,15 @@
 mod api;
+mod config;
 mod launcher;
 mod series;
 
 use api::{ApiClient, Room};
+use config::Kind;
 use eframe::egui;
 use egui_plot::{Line, Plot, Polygon};
 use launcher::Launcher;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use series::{Sample, Series};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -14,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// 界面配色：深色 / 浅色两套，跟随系统切换
+#[derive(Clone)]
 struct Theme {
     dark: bool,
     bg: egui::Color32,
@@ -114,6 +118,24 @@ fn read_system_dark() -> bool {
 #[cfg(not(windows))]
 fn read_system_dark() -> bool { true }
 
+/// 按设置决定深色/浅色：手动选过就听用户的，只有 system（或空值）才跟系统
+fn theme_dark_for(mode: &str) -> bool {
+    match mode {
+        "dark" => true,
+        "light" => false,
+        _ => read_system_dark(),
+    }
+}
+
+fn next_theme_mode(dark: bool) -> &'static str {
+    if dark { "light" } else { "dark" }
+}
+
+/// 是否跟随系统配色：只有 system（或未知值）才跟随，手动选过深色/浅色就固定住
+fn follows_system(mode: &str) -> bool {
+    !matches!(mode, "dark" | "light")
+}
+
 const DEFAULT_PORT: u16 = 2356;
 
 /// 持久化到 data/gui-settings.json 的设置
@@ -134,6 +156,10 @@ struct Config {
     player_geometry: Option<[i32; 4]>,
     /// 录制文件保存目录；空 = 程序同目录下的「录播文件」
     work_dir: String,
+    /// 点关闭按钮时只最小化，录制核心继续跑（从任务栏点回来即可）
+    minimize_on_close: bool,
+    /// 界面配色：system 跟随系统 / dark 深色 / light 浅色；手动选过就不再跟系统
+    theme_mode: String,
 }
 
 impl Default for Config {
@@ -150,8 +176,57 @@ impl Default for Config {
             player_path: String::new(),
             player_geometry: None,
             work_dir: String::new(),
+            minimize_on_close: false,
+            theme_mode: "system".into(),
         }
     }
+}
+
+/// 录制核心的全局设置界面状态
+#[derive(Clone)]
+struct FieldState {
+    /// 是否覆盖默认值（对应核心的 hasValue）
+    enabled: bool,
+    /// 当前值；未覆盖时这里放的是默认值，只用于展示
+    value: Value,
+}
+
+struct SettingsState {
+    loaded: bool,
+    error: Option<String>,
+    fields: std::collections::HashMap<&'static str, FieldState>,
+    defaults: std::collections::HashMap<&'static str, Value>,
+    template_check: Option<api::TemplateCheck>,
+    template_check_error: Option<String>,
+    note: Option<String>,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            error: None,
+            fields: std::collections::HashMap::new(),
+            defaults: std::collections::HashMap::new(),
+            template_check: None,
+            template_check_error: None,
+            note: None,
+        }
+    }
+}
+
+/// 单个房间的设置弹窗
+struct RoomDialog {
+    key: String,
+    room_id: i64,
+    name: String,
+    auto_record: bool,
+    fields: std::collections::HashMap<&'static str, FieldState>,
+    /// 每个字段「跟随全局」时继承到的值，仅用于展示
+    defaults: std::collections::HashMap<&'static str, Value>,
+    loaded: bool,
+    error: Option<String>,
+    note: Option<String>,
 }
 
 struct App {
@@ -175,6 +250,25 @@ struct App {
     api_workdir: Option<String>,
     logs: Vec<api::LogEntry>,
     elapsed: f64,
+    /// 关窗收尾只做一次，避免重复停核心
+    shutting_down: bool,
+    /// 设置窗口当前页签：0 连接与界面，1 常用录制，2 高级录制
+    settings_tab: u8,
+    settings: SettingsState,
+    /// 房间列表排序：0 默认（添加顺序），1 房间号，2 状态
+    sort_mode: u8,
+    /// 房间列表筛选：0 全部，1 录制中，2 直播中，3 空闲
+    filter: u8,
+    search: String,
+    show_meta: bool,
+    /// 待确认删除的房间：(key, 显示名)
+    pending_delete: Option<(String, String)>,
+    /// 待确认「全部关闭自动录制」
+    confirm_auto_off: bool,
+    /// 房间设置弹窗
+    room_dialog: Option<RoomDialog>,
+    /// 日志级别筛选："" 表示全部
+    log_level: String,
 }
 
 impl App {
@@ -186,16 +280,21 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("."));
         let launcher = Launcher::new(cfg.base_url.clone(), api::build_auth_header(&cfg.username, &cfg.password));
         let work_dir_str = cfg.work_dir.clone();
+        let th = Theme::new(theme_dark_for(&cfg.theme_mode));
         Self {
             cfg, client, launcher,
-            th: Theme::new(read_system_dark()),
+            th,
             last_theme_check: Instant::now(),
             exe_dir, work_dir_str,
             rooms: Vec::new(), series: HashMap::new(), poll_error: None,
             last_poll: Instant::now() - Duration::from_secs(10),
             status: String::new(), add_room_input: String::new(),
             show_settings: false, show_logs: false, logs: Vec::new(), api_workdir: None,
-            elapsed: 0.0,
+            elapsed: 0.0, shutting_down: false,
+            settings_tab: 0, settings: SettingsState::default(),
+            sort_mode: 0, filter: 0, search: String::new(), show_meta: true,
+            pending_delete: None, room_dialog: None, log_level: String::new(),
+            confirm_auto_off: false,
         }
     }
 
@@ -249,6 +348,22 @@ impl App {
 
     // ---------- 录制核心 ----------
 
+    /// 切换配色模式（system / light / dark）：立即生效、立即写盘，手动选定后不再被系统覆盖
+    fn set_theme_mode(&mut self, mode: &str, ctx: &egui::Context) {
+        self.cfg.theme_mode = mode.to_string();
+        self.th = Theme::new(theme_dark_for(mode));
+        self.last_theme_check = Instant::now();
+        apply_style(ctx, &self.th);
+        if let Err(e) = self.save_settings() {
+            self.gui_log(&format!("保存配色设置失败：{e}"));
+        }
+        self.status = match mode {
+            "light" => "配色已固定为浅色（点左侧刷新图标可改回跟随系统）".into(),
+            "dark" => "配色已固定为深色（点左侧刷新图标可改回跟随系统）".into(),
+            _ => format!("配色跟随系统（当前{}）", self.th.label()),
+        };
+    }
+
     fn bootstrap(&mut self) {
         let cfg_port = port_of(&self.cfg.base_url).unwrap_or(DEFAULT_PORT);
         let cli = launcher::find_cli(&self.exe_dir);
@@ -275,6 +390,268 @@ impl App {
         let auth = api::build_auth_header(&self.cfg.username, &self.cfg.password);
         self.launcher.set_endpoint(&self.cfg.base_url, auth);
         self.status = "已重连".into();
+        self.last_poll = Instant::now() - Duration::from_secs(10);
+        // 换了核心，之前读到的设置作废
+        self.settings = SettingsState::default();
+    }
+
+    // ---------- 录制设置 ----------
+
+    fn load_recording_settings(&mut self) {
+        let cfg = match self.client.get_global_config() {
+            Ok(v) => v,
+            Err(e) => {
+                self.settings.error = Some(format!("读取录制设置失败：{e}"));
+                self.settings.loaded = false;
+                return;
+            }
+        };
+        let defaults = self.client.get_default_config().unwrap_or(Value::Null);
+
+        let mut fields = std::collections::HashMap::new();
+        let mut default_map = std::collections::HashMap::new();
+        for f in config::FIELDS {
+            let (enabled, value) = config::read_field(&cfg, f);
+            let default = config::read_default(&defaults, f);
+            // 没覆盖时直接拿默认值做初始值：既用于展示，用户勾上「覆盖」后也从默认值开始改
+            let value = if enabled && !value.is_null() { value } else { default.clone() };
+            fields.insert(f.key, FieldState { enabled, value });
+            default_map.insert(f.default_key, default);
+        }
+        self.settings.fields = fields;
+        self.settings.defaults = default_map;
+        self.settings.loaded = true;
+        self.settings.error = None;
+        self.settings.note = None;
+    }
+
+    fn save_recording_settings(&mut self) {
+        let mut items = Vec::new();
+        for f in config::FIELDS {
+            if let Some(st) = self.settings.fields.get(f.key) {
+                items.push((f.key.to_string(), st.enabled, st.value.clone()));
+            }
+        }
+        if items.is_empty() {
+            self.settings.note = Some("还没有读到设置，先点「重新读取」".into());
+            return;
+        }
+        let body = config::build_patch(&items);
+        match self.client.set_global_config(&body) {
+            Ok(_) => {
+                self.load_recording_settings();
+                self.settings.note = Some("已保存，录制核心立即生效".into());
+                self.last_poll = Instant::now() - Duration::from_secs(10);
+            }
+            Err(e) => self.settings.note = Some(format!("保存失败：{e}")),
+        }
+    }
+
+    // ---------- 房间设置 ----------
+
+    fn open_room_settings(&mut self, room: &Room) {
+        self.room_dialog = Some(RoomDialog {
+            key: room.key(),
+            room_id: room.room_id,
+            name: room.display_name().to_string(),
+            auto_record: room.auto_record,
+            fields: std::collections::HashMap::new(),
+            defaults: std::collections::HashMap::new(),
+            loaded: false,
+            error: None,
+            note: None,
+        });
+        self.load_room_settings();
+    }
+
+    fn load_room_settings(&mut self) {
+        let Some(room_id) = self.room_dialog.as_ref().map(|d| d.room_id) else { return };
+        let cfg = self.client.get_room_config(room_id);
+        let global = self.client.get_global_config().unwrap_or(Value::Null);
+        let defaults_raw = self.client.get_default_config().unwrap_or(Value::Null);
+
+        let Some(dialog) = self.room_dialog.as_mut() else { return };
+        let cfg = match cfg {
+            Ok(v) => v,
+            Err(e) => {
+                dialog.error = Some(format!("读取房间设置失败：{e}"));
+                dialog.loaded = false;
+                return;
+            }
+        };
+
+        let mut fields = HashMap::new();
+        let mut defaults = HashMap::new();
+        for field in config::room_fields() {
+            let (enabled, value) = config::read_field(&cfg, field);
+            let inherited = config::effective_global(&global, &defaults_raw, field);
+            let value = if enabled && !value.is_null() { value } else { inherited.clone() };
+            fields.insert(field.key, FieldState { enabled, value });
+            defaults.insert(field.key, inherited);
+        }
+        dialog.auto_record = cfg
+            .get("autoRecord")
+            .and_then(Value::as_bool)
+            .unwrap_or(dialog.auto_record);
+        dialog.fields = fields;
+        dialog.defaults = defaults;
+        dialog.loaded = true;
+        dialog.error = None;
+    }
+
+    fn save_room_settings(&mut self) {
+        let Some(dialog) = self.room_dialog.as_ref() else { return };
+        let mut items = Vec::new();
+        for field in config::room_fields() {
+            if let Some(state) = dialog.fields.get(field.key) {
+                items.push((field.key.to_string(), state.enabled, state.value.clone()));
+            }
+        }
+        if items.is_empty() {
+            if let Some(dialog) = self.room_dialog.as_mut() {
+                dialog.note = Some("还没读到设置".into());
+            }
+            return;
+        }
+        let mut body = config::build_patch(&items);
+        if let Value::Object(map) = &mut body {
+            map.insert("autoRecord".to_string(), Value::Bool(dialog.auto_record));
+        }
+        let room_id = dialog.room_id;
+        match self.client.set_room_config(room_id, &body) {
+            Ok(_) => {
+                self.load_room_settings();
+                if let Some(dialog) = self.room_dialog.as_mut() {
+                    dialog.note = Some("已保存，立即生效".into());
+                }
+                self.last_poll = Instant::now() - Duration::from_secs(10);
+            }
+            Err(e) => {
+                if let Some(dialog) = self.room_dialog.as_mut() {
+                    dialog.note = Some(format!("保存失败：{e}"));
+                }
+            }
+        }
+    }
+
+    // ---------- 房间列表 ----------
+
+    /// 从「纯数字 / 直播间链接 / 带 room_id 参数的链接」里取出房间号
+    fn parse_room_input(raw: &str) -> Result<i64, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("请输入房间号或直播间链接".into());
+        }
+        if let Ok(v) = s.parse::<i64>() {
+            if v > 0 {
+                return Ok(v);
+            }
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("space.bilibili.com") {
+            return Err("这是主播主页链接，请填直播间链接或房间号".into());
+        }
+        for marker in ["live.bilibili.com/", "room_id=", "roomid="] {
+            if let Some(pos) = lower.find(marker) {
+                let rest = &s[pos + marker.len()..];
+                // 先看路径段：/12345、/blanc/12345、/h5/12345（h5 这种带数字的前缀不能直接取）
+                let path = rest.split(['?', '#']).next().unwrap_or(rest);
+                for seg in path.split('/') {
+                    if !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(v) = seg.parse::<i64>() {
+                            if v > 0 {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                }
+                // 再看 ?room_id=12345 这类参数
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse::<i64>() {
+                    if v > 0 {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        Err("没认出房间号：支持纯数字、https://live.bilibili.com/12345 这类链接".into())
+    }
+
+    fn visible_rooms(&self) -> Vec<Room> {
+        let query = self.search.trim().to_lowercase();
+        let mut list: Vec<Room> = self
+            .rooms
+            .iter()
+            .filter(|r| {
+                match self.filter {
+                    1 if !r.recording => return false,
+                    2 if !r.streaming => return false,
+                    3 if r.recording || r.streaming => return false,
+                    _ => {}
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    r.name.as_deref().unwrap_or(""),
+                    r.title.as_deref().unwrap_or(""),
+                    r.room_id,
+                    r.short_id
+                )
+                .to_lowercase();
+                haystack.contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        match self.sort_mode {
+            1 => list.sort_by_key(|r| r.room_id),
+            2 => list.sort_by_key(|r| (if r.recording { 0 } else if r.streaming { 1 } else { 2 }, r.room_id)),
+            _ => {}
+        }
+        list
+    }
+
+    fn batch(&mut self, action: &str) {
+        let rooms = self.rooms.clone();
+        if rooms.is_empty() {
+            self.status = "还没有房间".into();
+            return;
+        }
+        let (mut ok, mut fail) = (0usize, 0usize);
+        for room in &rooms {
+            let key = room.key();
+            let res = match action {
+                "refresh_all" => self.client.refresh(&key),
+                "start_all" => {
+                    if room.recording { Ok(()) } else { self.client.start(&key) }
+                }
+                "stop_all" => {
+                    if room.recording { self.client.stop(&key) } else { Ok(()) }
+                }
+                "auto_on" => self.client.set_auto_record(room.room_id, true),
+                "auto_off" => self.client.set_auto_record(room.room_id, false),
+                _ => Ok(()),
+            };
+            match res {
+                Ok(()) => ok += 1,
+                Err(_) => fail += 1,
+            }
+        }
+        let label = match action {
+            "refresh_all" => "刷新全部",
+            "start_all" => "全部开始",
+            "stop_all" => "全部停止",
+            "auto_on" => "全部开启自动录制",
+            "auto_off" => "全部关闭自动录制",
+            _ => action,
+        };
+        self.status = if fail == 0 {
+            format!("{label}：{ok} 个房间")
+        } else {
+            format!("{label}：成功 {ok}，失败 {fail}")
+        };
         self.last_poll = Instant::now() - Duration::from_secs(10);
     }
 
@@ -437,8 +814,42 @@ impl eframe::App for App {
         let now = Instant::now();
         self.elapsed += ctx.input(|i| i.unstable_dt as f64);
 
-        // 每 5 秒检查一次系统主题，变了就跟着切换
-        if self.last_theme_check.elapsed() > Duration::from_secs(5) {
+        // 关窗前收尾：停掉录制（让 FLV 正常写完）并结束自己拉起的录制核心。
+        // eframe 在部分平台是直接 exit(0) 退出，不会走 Drop，所以必须在这里做，
+        // 否则每次关窗都会留下一个没有界面的核心进程继续跑。
+        if !self.shutting_down && ctx.input(|i| i.viewport().close_requested()) {
+            if self.cfg.minimize_on_close {
+                // 只收窗不收工：录制核心继续跑，任务栏点回来就能看到
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.status = "已最小化到任务栏，录制继续".into();
+            } else {
+                self.shutting_down = true;
+                self.gui_log("窗口关闭：停止录制核心并保存设置");
+                self.launcher.stop();
+                if let Err(e) = self.save_settings() {
+                    self.gui_log(&format!("关闭时保存设置失败：{e}"));
+                }
+            }
+        }
+        // 已经在收尾了，不再拉取房间列表、不再画界面
+        if self.shutting_down {
+            return;
+        }
+
+        // 第一次打开录制设置页时读一遍核心配置
+        if self.show_settings
+            && self.settings_tab > 0
+            && !self.settings.loaded
+            && self.settings.error.is_none()
+        {
+            self.load_recording_settings();
+        }
+
+        // 只有「跟随系统」时才每 5 秒检查系统主题；手动选过深色/浅色就不再被覆盖
+        if follows_system(&self.cfg.theme_mode)
+            && self.last_theme_check.elapsed() > Duration::from_secs(5)
+        {
             self.last_theme_check = now;
             let sys_dark = read_system_dark();
             if sys_dark != self.th.dark {
@@ -476,6 +887,15 @@ impl eframe::App for App {
                     ui.label(weak_text(&self.th, &status));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("退出").on_hover_text("停止录制并退出程序").clicked() {
+                        self.shutting_down = true;
+                        self.gui_log("用户点击退出：停止录制核心并保存设置");
+                        self.launcher.stop();
+                        if let Err(e) = self.save_settings() {
+                            self.gui_log(&format!("退出时保存设置失败：{e}"));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     if ui.button("设置").clicked() { self.show_settings ^= true; }
                     if ui.button("日志").clicked() {
                         self.show_logs ^= true;
@@ -483,38 +903,103 @@ impl eframe::App for App {
                             if let Ok(logs) = self.client.fetch_logs() { self.logs = logs; }
                         }
                     }
-                    if ui.button(if self.th.dark { "浅色" } else { "深色" })
-                        .on_hover_text("切换界面配色；平时跟随系统，这里可手动切")
-                        .clicked()
-                    {
-                        self.th = Theme::new(!self.th.dark);
-                        apply_style(ctx, &self.th);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let (is_auto, is_light, is_dark) = (
+                            self.cfg.theme_mode == "system",
+                            self.cfg.theme_mode == "light",
+                            self.cfg.theme_mode == "dark",
+                        );
+                        if ui.selectable_label(is_auto, "🔄")
+                            .on_hover_text("跟随系统：系统换深浅色，界面跟着换")
+                            .clicked()
+                        {
+                            self.set_theme_mode("system", ctx);
+                        }
+                        if ui.selectable_label(is_light, "☀")
+                            .on_hover_text("固定浅色（不再跟随系统）")
+                            .clicked()
+                        {
+                            self.set_theme_mode("light", ctx);
+                        }
+                        if ui.selectable_label(is_dark, "🌙")
+                            .on_hover_text("固定深色（不再跟随系统）")
+                            .clicked()
+                        {
+                            self.set_theme_mode("dark", ctx);
+                        }
+                    });
                 });
             });
         });
 
         if self.show_settings { self.render_settings(ctx); }
         if self.show_logs { self.render_logs(ctx); }
+        if self.room_dialog.is_some() { self.render_room_dialog(ctx); }
+        self.render_confirm_dialogs(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("添加房间:");
-                ui.text_edit_singleline(&mut self.add_room_input);
-                if ui.button("添加").clicked() {
-                    if let Ok(id) = self.add_room_input.trim().parse::<i64>() {
-                        match self.client.add_room(id, true) {
-                            Ok(()) => { self.status = format!("已添加房间 {id}"); self.add_room_input.clear(); }
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_room_input)
+                        .hint_text("房间号或直播间链接")
+                        .desired_width(210.0),
+                );
+                let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("添加").clicked() || submitted {
+                    match Self::parse_room_input(&self.add_room_input) {
+                        Ok(id) => match self.client.add_room(id, true) {
+                            Ok(()) => {
+                                self.status = format!("已添加房间 {id}");
+                                self.add_room_input.clear();
+                            }
                             Err(e) => self.status = format!("添加失败：{e}"),
-                        }
-                    } else { self.status = "房间号无效".into(); }
+                        },
+                        Err(e) => self.status = e,
+                    }
                     self.last_poll = Instant::now() - Duration::from_secs(10);
                 }
+
+                ui.separator();
+                ui.label("搜索");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("标题 / 主播 / 房间号")
+                        .desired_width(170.0),
+                );
+                egui::ComboBox::from_id_salt("sort_mode")
+                    .selected_text(match self.sort_mode { 1 => "按房间号", 2 => "按状态", _ => "默认顺序" })
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.sort_mode, 0, "默认顺序");
+                        ui.selectable_value(&mut self.sort_mode, 1, "按房间号");
+                        ui.selectable_value(&mut self.sort_mode, 2, "按状态");
+                    });
+                egui::ComboBox::from_id_salt("filter_mode")
+                    .selected_text(match self.filter { 1 => "录制中", 2 => "直播中", 3 => "空闲", _ => "全部" })
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter, 0, "全部");
+                        ui.selectable_value(&mut self.filter, 1, "录制中");
+                        ui.selectable_value(&mut self.filter, 2, "直播中");
+                        ui.selectable_value(&mut self.filter, 3, "空闲");
+                    });
+                ui.checkbox(&mut self.show_meta, "显示标题与分区");
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("刷新全部").clicked() { self.batch("refresh_all"); }
+                if ui.small_button("全部开始").clicked() { self.batch("start_all"); }
+                if ui.small_button("全部停止").clicked() { self.batch("stop_all"); }
+                if ui.small_button("自动录制全开").clicked() { self.batch("auto_on"); }
+                if ui.small_button("自动录制全关").clicked() { self.confirm_auto_off = true; }
+                let shown = self.visible_rooms().len();
+                ui.label(weak_text(&self.th, &format!("显示 {shown} / 共 {}", self.rooms.len())));
             });
             ui.separator();
 
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let rooms = self.rooms.clone();
+                let rooms = self.visible_rooms();
                 // 自适应网格：按可用宽度决定列数（每格最小 360px，最多 4 列）。
                 // 用 Grid 而不是手动 horizontal 排布，保证同行卡片顶部对齐。
                 let avail = ui.available_width();
@@ -545,7 +1030,12 @@ impl eframe::App for App {
                         ui.end_row();
                     });
                 if rooms.is_empty() {
-                    self.render_empty_hint(ui);
+                    if !self.rooms.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(weak_text(&self.th, "没有符合搜索/筛选条件的房间。"));
+                    } else {
+                        self.render_empty_hint(ui);
+                    }
                 }
             });
         });
@@ -562,6 +1052,15 @@ fn weak_text(th: &Theme, s: &str) -> egui::RichText {
 /// 有限数值保留 n 位小数；NaN / Infinity 显示为 "—"
 fn fmt_finite(x: f64, digits: usize) -> String {
     if x.is_finite() { format!("{x:.digits$}") } else { "—".to_string() }
+}
+
+/// 日志时间只显示时分秒（核心给的是完整 ISO 时间）
+fn short_time(ts: &str) -> String {
+    if ts.is_empty() {
+        return String::new();
+    }
+    let part = ts.split('T').nth(1).or_else(|| ts.split(' ').nth(1)).unwrap_or(ts);
+    part.chars().take(8).collect()
 }
 
 impl App {
@@ -625,10 +1124,37 @@ impl App {
                 self.status_pill(ui, room);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("…", |ui| {
+                        if ui.button("房间设置…").clicked() {
+                            let r = room.clone();
+                            self.open_room_settings(&r);
+                            ui.close_menu();
+                        }
+                        if ui.button("打开直播间").clicked() {
+                            let url = format!("https://live.bilibili.com/{}", room.room_id);
+                            match launcher::open_url(&url) {
+                                Ok(()) => self.status = format!("已打开 {url}"),
+                                Err(e) => self.status = e,
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("复制房间号").clicked() {
+                            ui.ctx().copy_text(room.room_id.to_string());
+                            self.status = "已复制房间号".into();
+                            ui.close_menu();
+                        }
+                        if ui.button("复制标题").clicked() {
+                            ui.ctx().copy_text(room.display_title().to_string());
+                            self.status = "已复制标题".into();
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("刷新房间信息").clicked() { self.act(&key, "refresh"); ui.close_menu(); }
                         if ui.button("切片").clicked() { self.act(&key, "split"); ui.close_menu(); }
                         ui.separator();
-                        if ui.button(egui::RichText::new("删除房间").color(self.th.bad)).clicked() { self.act(&key, "delete"); ui.close_menu(); }
+                        if ui.button(egui::RichText::new("删除房间").color(self.th.bad)).clicked() {
+                            self.pending_delete = Some((key.clone(), format!("{}({})", room.display_name(), room.room_id)));
+                            ui.close_menu();
+                        }
                     });
                     if ui.add_enabled(room.recording, egui::Button::new("⏵ 播放")).clicked() {
                         let r = room.clone();
@@ -636,8 +1162,12 @@ impl App {
                     }
                 });
             });
-            ui.label(egui::RichText::new(room.display_title()).small().color(self.th.muted));
-            ui.label(egui::RichText::new(format!("{} · 房间 {}", room.display_area(), room.room_id)).small().color(self.th.muted));
+            if self.show_meta {
+                ui.label(egui::RichText::new(room.display_title()).small().color(self.th.muted));
+                ui.label(egui::RichText::new(format!("{} · 房间 {}", room.display_area(), room.room_id)).small().color(self.th.muted));
+            } else {
+                ui.label(egui::RichText::new(format!("房间 {}", room.room_id)).small().color(self.th.muted));
+            }
 
             // 码率行：大数字 + 单位，右侧录制控制
             ui.add_space(2.0);
@@ -736,105 +1266,623 @@ impl App {
         let mut open = self.show_settings;
         let work_dir = self.work_dir();
         let data_dir = self.data_dir();
-        egui::Window::new("设置").open(&mut open).resizable(false).show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                ui.label("连接");
-                ui.label("API 地址");
-                ui.text_edit_singleline(&mut self.cfg.base_url);
+        egui::Window::new("设置")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(760.0, 620.0))
+            .min_width(620.0)
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("用户名");
-                    ui.text_edit_singleline(&mut self.cfg.username);
-                    ui.label("密码");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.password).password(true));
+                    ui.selectable_value(&mut self.settings_tab, 0, "连接与界面");
+                    ui.selectable_value(&mut self.settings_tab, 1, "常用录制");
+                    ui.selectable_value(&mut self.settings_tab, 2, "高级录制");
                 });
-
                 ui.separator();
-                ui.label("录制核心");
-                ui.checkbox(&mut self.cfg.auto_launch, "连不上时自动启动 cli 文件夹里的录制核心");
-                ui.label("录制文件保存目录（修改保存后自动重启录制核心）");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.work_dir_str);
-                    if ui.small_button("浏览…").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.work_dir_str = dir.display().to_string();
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.small_button("打开保存目录").clicked() {
-                        let _ = std::fs::create_dir_all(&work_dir);
-                        match launcher::open_with_default(&work_dir) {
-                            Ok(()) => self.status = format!("已打开 {}", work_dir.display()),
-                            Err(e) => self.status = e,
-                        }
-                    }
-                    if ui.small_button("打开数据目录").clicked() {
-                        let _ = std::fs::create_dir_all(&data_dir);
-                        match launcher::open_with_default(&data_dir) {
-                            Ok(()) => self.status = format!("已打开 {}", data_dir.display()),
-                            Err(e) => self.status = e,
-                        }
-                    }
-                    if self.launcher.pid().is_some() && ui.small_button("重启录制核心").clicked() {
-                        self.launcher.stop();
-                        self.launcher.reset();
-                    }
-                });
 
-                ui.separator();
-                ui.label("折线图");
-                ui.label("轮询间隔（毫秒）");
-                ui.add(egui::Slider::new(&mut self.cfg.poll_ms, 500..=10000));
-                ui.label("折线图最大点数");
-                ui.add(egui::Slider::new(&mut self.cfg.max_points, 30..=600));
-                ui.horizontal(|ui| {
-                    ui.label("短期均线");
-                    ui.add(egui::DragValue::new(&mut self.cfg.ma_short).range(2..=30));
-                    ui.label("长期均线");
-                    ui.add(egui::DragValue::new(&mut self.cfg.ma_long).range(3..=60));
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(540.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.settings_tab {
+                            1 => self.render_recording_settings(ui, false),
+                            2 => self.render_recording_settings(ui, true),
+                            _ => {
+                                ui.label("连接");
+                                ui.label("API 地址");
+                                ui.text_edit_singleline(&mut self.cfg.base_url);
+                                ui.horizontal(|ui| {
+                                    ui.label("用户名");
+                                    ui.text_edit_singleline(&mut self.cfg.username);
+                                    ui.label("密码");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cfg.password).password(true));
+                                });
 
-                ui.separator();
-                ui.label("播放");
-                ui.label("播放器程序路径（ffplay/mpv/PotPlayer 等，留空用系统默认；ffplay 可直接看正在写的文件）");
-                ui.text_edit_singleline(&mut self.cfg.player_path);
+                                ui.separator();
+                                ui.label("界面配色");
+                                ui.horizontal(|ui| {
+                                    let mut mode = if self.cfg.theme_mode == "dark" || self.cfg.theme_mode == "light" {
+                                        self.cfg.theme_mode.clone()
+                                    } else { "system".to_string() };
+                                    let mut changed = false;
+                                    for (val, text) in [("system", "跟随系统"), ("dark", "深色"), ("light", "浅色")] {
+                                        if ui.radio_value(&mut mode, val.to_string(), text).changed() { changed = true; }
+                                    }
+                                    if changed {
+                                        self.cfg.theme_mode = mode;
+                                        self.th = Theme::new(theme_dark_for(&self.cfg.theme_mode));
+                                        apply_style(ctx, &self.th);
+                                        if let Err(e) = self.save_settings() {
+                                            self.gui_log(&format!("保存配色设置失败：{e}"));
+                                        }
+                                    }
+                                });
 
-                ui.separator();
-                if ui.button("保存并重连").clicked() {
-                    let old_wd = self.cfg.work_dir.clone();
-                    self.cfg.work_dir = self.work_dir_str.trim_matches('"').trim().to_string();
-                    let work_dir_changed = old_wd != self.cfg.work_dir;
-                    match self.save_settings() {
-                        Ok(()) => {
-                            // 目录变了就重启核心，让新目录立即生效（核心是 GUI 拉起时才传目录）
-                            if work_dir_changed && self.launcher.pid().is_some() {
-                                self.launcher.stop();
-                                self.launcher.reset();
-                                self.status = "工作目录已更改，录制核心正在重启…".into();
+                                ui.separator();
+                                ui.label("录制核心");
+                                ui.checkbox(&mut self.cfg.auto_launch, "连不上时自动启动 cli 文件夹里的录制核心");
+                                ui.checkbox(
+                                    &mut self.cfg.minimize_on_close,
+                                    "点关闭按钮时最小化，录制继续（从任务栏点回来）",
+                                );
+                                ui.label("录制文件保存目录（修改保存后自动重启录制核心）");
+                                ui.horizontal(|ui| {
+                                    ui.text_edit_singleline(&mut self.work_dir_str);
+                                    if ui.small_button("浏览…").clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                            self.work_dir_str = dir.display().to_string();
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("打开保存目录").clicked() {
+                                        let _ = std::fs::create_dir_all(&work_dir);
+                                        match launcher::open_with_default(&work_dir) {
+                                            Ok(()) => self.status = format!("已打开 {}", work_dir.display()),
+                                            Err(e) => self.status = e,
+                                        }
+                                    }
+                                    if ui.small_button("打开数据目录").clicked() {
+                                        let _ = std::fs::create_dir_all(&data_dir);
+                                        match launcher::open_with_default(&data_dir) {
+                                            Ok(()) => self.status = format!("已打开 {}", data_dir.display()),
+                                            Err(e) => self.status = e,
+                                        }
+                                    }
+                                    if self.launcher.pid().is_some() && ui.small_button("重启录制核心").clicked() {
+                                        self.launcher.stop();
+                                        self.launcher.reset();
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.label("折线图");
+                                ui.label("轮询间隔（毫秒）");
+                                ui.add(egui::Slider::new(&mut self.cfg.poll_ms, 500..=10000));
+                                ui.label("折线图最大点数");
+                                ui.add(egui::Slider::new(&mut self.cfg.max_points, 30..=600));
+                                ui.horizontal(|ui| {
+                                    ui.label("短期均线");
+                                    ui.add(egui::DragValue::new(&mut self.cfg.ma_short).range(2..=30));
+                                    ui.label("长期均线");
+                                    ui.add(egui::DragValue::new(&mut self.cfg.ma_long).range(3..=60));
+                                });
+
+                                ui.separator();
+                                ui.label("播放");
+                                ui.label("播放器程序路径（ffplay/mpv/PotPlayer 等，留空用系统默认；ffplay 可直接看正在写的文件）");
+                                ui.text_edit_singleline(&mut self.cfg.player_path);
+
+                                ui.separator();
+                                if ui.button("保存并重连").clicked() {
+                                    let old_wd = self.cfg.work_dir.clone();
+                                    self.cfg.work_dir = self.work_dir_str.trim_matches('"').trim().to_string();
+                                    let work_dir_changed = old_wd != self.cfg.work_dir;
+                                    match self.save_settings() {
+                                        Ok(()) => {
+                                            // 目录变了就重启核心，让新目录立即生效（核心是 GUI 拉起时才传目录）
+                                            if work_dir_changed && self.launcher.pid().is_some() {
+                                                self.launcher.stop();
+                                                self.launcher.reset();
+                                                self.status = "工作目录已更改，录制核心正在重启…".into();
+                                            }
+                                            self.reconnect();
+                                        }
+                                        Err(e) => self.status = e,
+                                    }
+                                }
                             }
-                            self.reconnect();
                         }
-                        Err(e) => self.status = e,
+                    });
+            });
+        self.show_settings = open;
+    }
+
+    /// 录制核心的全局设置。advanced=true 时只显示网络/时序/脚本这几组。
+    fn render_recording_settings(&mut self, ui: &mut egui::Ui, advanced: bool) {
+        let mut save = false;
+        {
+            let App { settings, client, th, .. } = self;
+
+            if let Some(err) = &settings.error {
+                ui.colored_label(th.bad, err);
+                if ui.button("重新读取").clicked() {
+                    settings.error = None;
+                    settings.loaded = false;
+                }
+                return;
+            }
+            if !settings.loaded {
+                ui.label("正在读取录制设置…");
+                return;
+            }
+
+            let groups: &[&str] = if advanced {
+                &["网络", "时序（高级）", "脚本（高级）"]
+            } else {
+                &["录制", "弹幕", "文件与命名", "通知与集成"]
+            };
+
+            for group in groups {
+                egui::CollapsingHeader::new(*group)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for field in config::FIELDS.iter().filter(|f| f.group == *group) {
+                            let Some(state) = settings.fields.get_mut(field.key) else { continue };
+                            let default = settings
+                                .defaults
+                                .get(field.default_key)
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            render_field_row(ui, field, state, &default, th);
+
+                            if field.key == TEMPLATE_FIELD {
+                                ui.horizontal(|ui| {
+                                    if ui.button("用示例数据测试").clicked() {
+                                        let template = settings
+                                            .fields
+                                            .get(TEMPLATE_FIELD)
+                                            .and_then(|s| s.value.as_str())
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        match client.generate_file_name(&template) {
+                                            Ok(check) => {
+                                                settings.template_check = Some(check);
+                                                settings.template_check_error = None;
+                                            }
+                                            Err(e) => {
+                                                settings.template_check = None;
+                                                settings.template_check_error = Some(e);
+                                            }
+                                        }
+                                    }
+                                    if let Some(check) = &settings.template_check {
+                                        if check.ok {
+                                            ui.colored_label(th.ok, format!("→ {}", check.relative));
+                                        } else {
+                                            ui.colored_label(th.bad, format!("模板有问题：{} → {}", check.message, check.relative));
+                                        }
+                                    }
+                                    if let Some(e) = &settings.template_check_error {
+                                        ui.colored_label(th.bad, format!("测试失败：{e}"));
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(
+                                        "可用变量：roomId、shortId、name、uid、title、areaParent、areaChild、partIndex、qn、now；\
+                                         过滤器有 unescape、format_date、time_zone、format_qn 等，写法同 Fluid 模板。",
+                                    )
+                                    .small()
+                                    .color(th.muted),
+                                );
+                            }
+                        }
+                    });
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("保存录制设置").clicked() {
+                    save = true;
+                }
+                if ui.button("全部使用默认").clicked() {
+                    for state in settings.fields.values_mut() {
+                        state.enabled = false;
                     }
+                    save = true;
+                }
+                if ui.button("重新读取").clicked() {
+                    settings.loaded = false;
+                    settings.error = None;
+                    settings.note = None;
+                }
+                if let Some(note) = &settings.note {
+                    ui.label(egui::RichText::new(note).color(th.muted));
                 }
             });
-        });
-        self.show_settings = open;
+            ui.label(
+                egui::RichText::new("勾选框 = 覆盖默认值；不勾选就跟随「全部使用默认」里的核心默认值。")
+                    .small()
+                    .color(th.muted),
+            );
+        }
+
+        if save {
+            self.save_recording_settings();
+        }
+    }
+
+    /// 单房间设置弹窗
+    fn render_room_dialog(&mut self, ctx: &egui::Context) {
+        let th = self.th.clone();
+        let mut open = true;
+        let mut cancel = false;
+        let mut save = false;
+        let mut reload = false;
+
+        if let Some(dialog) = self.room_dialog.as_mut() {
+            egui::Window::new(format!("房间设置 · {}", dialog.name))
+                .open(&mut open)
+                .resizable(true)
+                .default_size(egui::vec2(660.0, 560.0))
+                .show(ctx, |ui| {
+                    if let Some(err) = &dialog.error {
+                        ui.colored_label(th.bad, err);
+                        if ui.button("重新读取").clicked() {
+                            reload = true;
+                        }
+                        return;
+                    }
+                    if !dialog.loaded {
+                        ui.label("正在读取房间设置…");
+                        return;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("房间 {}", dialog.room_id)).small().color(th.muted));
+                        ui.separator();
+                        ui.checkbox(&mut dialog.auto_record, "开播时自动录制");
+                    });
+                    ui.label(
+                        egui::RichText::new("勾选的项覆盖全局设置；不勾选就跟随全局（右边灰字是当前全局值）。")
+                            .small()
+                            .color(th.muted),
+                    );
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for group in ["录制", "弹幕"] {
+                                egui::CollapsingHeader::new(group)
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        for field in config::room_fields().filter(|f| f.group == group) {
+                                            let Some(state) = dialog.fields.get_mut(field.key) else { continue };
+                                            let default = dialog
+                                                .defaults
+                                                .get(field.key)
+                                                .cloned()
+                                                .unwrap_or(Value::Null);
+                                            render_field_row(ui, field, state, &default, &th);
+                                        }
+                                    });
+                            }
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("全部跟随全局").clicked() {
+                            for state in dialog.fields.values_mut() {
+                                state.enabled = false;
+                            }
+                            save = true;
+                        }
+                        if let Some(note) = &dialog.note {
+                            ui.label(egui::RichText::new(note).color(th.muted));
+                        }
+                    });
+                });
+        }
+
+        if save {
+            self.save_room_settings();
+        }
+        if reload {
+            self.load_room_settings();
+        }
+        if cancel {
+            open = false;
+        }
+        if !open {
+            self.room_dialog = None;
+        }
+    }
+
+    fn render_confirm_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some((key, name)) = self.pending_delete.clone() {
+            let mut open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("删除房间")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!("确定从列表删除 {name} 吗？"));
+                    ui.label(
+                        egui::RichText::new("只删除房间条目，已经录好的文件不会被删。")
+                            .small()
+                            .color(self.th.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("删除").color(self.th.bad)).clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                open = false;
+            }
+            if confirm {
+                self.act(&key, "delete");
+                self.pending_delete = None;
+            } else if !open {
+                self.pending_delete = None;
+            }
+        }
+
+        if self.confirm_auto_off {
+            let mut open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("关闭自动录制")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("把所有房间的「开播自动录制」关掉？之后开播不会自动开始录制。");
+                    ui.horizontal(|ui| {
+                        if ui.button("全部关闭").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                open = false;
+            }
+            if confirm {
+                self.batch("auto_off");
+                self.confirm_auto_off = false;
+            } else if !open {
+                self.confirm_auto_off = false;
+            }
+        }
+    }
+
+    fn level_color(&self, level: &str) -> egui::Color32 {
+        let l = level.to_ascii_lowercase();
+        if l.starts_with("err") || l.contains("fatal") {
+            self.th.bad
+        } else if l.starts_with("warn") || l.starts_with("wrn") {
+            self.th.warn
+        } else {
+            self.th.muted
+        }
     }
 
     fn render_logs(&mut self, ctx: &egui::Context) {
         let mut open = self.show_logs;
-        egui::Window::new("日志").open(&mut open).resizable(true).default_size(egui::vec2(700.0, 400.0)).show(ctx, |ui| {
-            if ui.button("刷新").clicked() {
-                if let Ok(logs) = self.client.fetch_logs() { self.logs = logs; }
-            }
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                for log in self.logs.iter().rev().take(150) {
-                    ui.label(egui::RichText::new(&log.message).small().monospace());
-                }
+        let th = self.th.clone();
+        let level_filter = self.log_level.clone();
+
+        egui::Window::new("日志")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(880.0, 480.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("刷新").clicked() {
+                        if let Ok(logs) = self.client.fetch_logs() {
+                            self.logs = logs;
+                        }
+                    }
+                    egui::ComboBox::from_id_salt("log_level")
+                        .selected_text(match self.log_level.as_str() {
+                            "Error" => "仅错误",
+                            "Warning" => "仅警告",
+                            "Information" => "仅信息",
+                            _ => "全部级别",
+                        })
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.log_level, String::new(), "全部级别");
+                            ui.selectable_value(&mut self.log_level, "Information".to_string(), "仅信息");
+                            ui.selectable_value(&mut self.log_level, "Warning".to_string(), "仅警告");
+                            ui.selectable_value(&mut self.log_level, "Error".to_string(), "仅错误");
+                        });
+
+                    let matches = |log: &&api::LogEntry| {
+                        level_filter.is_empty() || log.level.eq_ignore_ascii_case(&level_filter)
+                    };
+                    if ui.button("复制当前列表").clicked() {
+                        let mut text = String::new();
+                        for log in self.logs.iter().rev().filter(matches) {
+                            text.push_str(&format!("{} [{}] {}\n", log.timestamp, log.level, log.message));
+                        }
+                        ui.ctx().copy_text(text);
+                        self.status = "已复制日志".into();
+                    }
+                    let count = self.logs.iter().filter(matches).count();
+                    ui.label(egui::RichText::new(format!("共 {count} 条")).small().color(th.muted));
+                });
+                ui.separator();
+
+                egui::ScrollArea::both().stick_to_bottom(true).show(ui, |ui| {
+                    egui::Grid::new("log_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing(egui::vec2(12.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("时间").strong().small());
+                            ui.label(egui::RichText::new("级别").strong().small());
+                            ui.label(egui::RichText::new("房间").strong().small());
+                            ui.label(egui::RichText::new("内容").strong().small());
+                            ui.end_row();
+
+                            for log in self.logs.iter().rev().take(300) {
+                                if !level_filter.is_empty() && !log.level.eq_ignore_ascii_case(&level_filter) {
+                                    continue;
+                                }
+                                ui.label(egui::RichText::new(short_time(&log.timestamp)).small().color(th.muted));
+                                ui.label(egui::RichText::new(&log.level).small().color(self.level_color(&log.level)));
+                                ui.label(
+                                    egui::RichText::new(
+                                        log.room_id.map(|r| r.to_string()).unwrap_or_default(),
+                                    )
+                                    .small()
+                                    .color(th.muted),
+                                );
+                                ui.label(egui::RichText::new(&log.message).small())
+                                    .on_hover_text(&log.message);
+                                ui.end_row();
+                            }
+                        });
+                });
             });
-        });
         self.show_logs = open;
+    }
+}
+
+const TEMPLATE_FIELD: &str = "optionalFileNameRecordTemplate";
+
+/// 未覆盖默认值时，展示核心当前的默认值
+fn field_preview(kind: Kind, value: &Value) -> String {
+    match kind {
+        Kind::Bool => config::bool_text(value).to_string(),
+        Kind::UInt { unit, .. } => format!("{}{}", value.as_u64().unwrap_or(0), unit),
+        Kind::Enum(_) => config::enum_text(kind, value),
+        Kind::Text | Kind::Multiline => {
+            let text = value.as_str().unwrap_or_default();
+            if text.is_empty() {
+                "（空）".to_string()
+            } else {
+                let first = text.lines().next().unwrap_or_default();
+                let mut s: String = first.chars().take(48).collect();
+                if first.chars().count() > 48 {
+                    s.push('…');
+                }
+                s
+            }
+        }
+    }
+}
+
+fn render_editor(ui: &mut egui::Ui, field: &config::Field, state: &mut FieldState) {
+    match field.kind {
+        Kind::Bool => {
+            let mut value = state.value.as_bool().unwrap_or(false);
+            if ui.checkbox(&mut value, "开启").changed() {
+                state.value = json!(value);
+            }
+        }
+        Kind::UInt { min, max, step, unit } => {
+            let mut value = state.value.as_u64().unwrap_or(min as u64) as u32;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut value)
+                        .range(min..=max)
+                        .speed(step.max(1) as f64)
+                        .suffix(unit),
+                )
+                .changed()
+            {
+                state.value = json!(value);
+            }
+        }
+        Kind::Text => {
+            let mut text = state.value.as_str().unwrap_or_default().to_string();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(300.0)
+                        .hint_text("留空使用默认"),
+                )
+                .changed()
+            {
+                state.value = json!(text);
+            }
+        }
+        Kind::Multiline => {
+            // 多行输入在下面单独占一行
+        }
+        Kind::Enum(options) => {
+            let current = state.value.as_i64().unwrap_or(0);
+            let label = options
+                .iter()
+                .find(|(_, v)| *v == current)
+                .map(|(l, _)| *l)
+                .unwrap_or("—");
+            egui::ComboBox::from_id_salt(field.key)
+                .selected_text(label)
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (text, value) in options {
+                        if ui.selectable_label(current == *value, *text).clicked() {
+                            state.value = json!(value);
+                        }
+                    }
+                });
+        }
+    }
+}
+
+fn render_field_row(
+    ui: &mut egui::Ui,
+    field: &config::Field,
+    state: &mut FieldState,
+    default: &Value,
+    th: &Theme,
+) {
+    ui.horizontal(|ui| {
+        let check = ui.checkbox(&mut state.enabled, "");
+        check.on_hover_text("勾选后覆盖核心默认值");
+        let label = egui::Label::new(egui::RichText::new(field.label)).truncate();
+        let response = ui.add_sized([170.0, 18.0], label);
+        if !field.hint.is_empty() {
+            response.on_hover_text(field.hint);
+        }
+        if state.enabled {
+            render_editor(ui, field, state);
+        } else {
+            ui.label(egui::RichText::new(field_preview(field.kind, default)).color(th.muted));
+        }
+    });
+
+    if state.enabled && matches!(field.kind, Kind::Multiline) {
+        let mut text = state.value.as_str().unwrap_or_default().to_string();
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut text)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3)
+                .hint_text("留空使用默认"),
+        );
+        if response.changed() {
+            state.value = json!(text);
+        }
     }
 }
 
@@ -883,13 +1931,48 @@ fn apply_style(ctx: &egui::Context, th: &Theme) {
     ctx.set_style(style);
 }
 
-fn install_chinese_font(ctx: &egui::Context) {    let candidates = [
-        r"C:\Users\94094\AppData\Roaming\kingsoft\office6\docerFonts\MiSans Bold.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Users\94094\AppData\Local\Microsoft\Windows\Fonts\MiSans VF.ttf",
-    ];
+/// 安装中文字体：优先用程序目录 `fonts/` 里自带的字体，其次系统字体。
+/// 不硬编码用户名，换机器、换安装位置都能找到字体。
+fn install_chinese_font(ctx: &egui::Context) {
+    let exe_dir = std::env::current_exe().ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 1) 随包分发的字体：fonts/ 下的 ttf/ttc/otf，按文件名排序保证结果稳定
+    if let Ok(entries) = std::fs::read_dir(exe_dir.join("fonts")) {
+        let mut bundled: Vec<PathBuf> = entries.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_font_file(p))
+            .collect();
+        bundled.sort();
+        candidates.extend(bundled);
+    }
+
+    // 2) Windows 自带字体（同时覆盖简体和繁体）
+    let fonts_dir = std::env::var("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    for name in ["msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"] {
+        candidates.push(fonts_dir.join(name));
+    }
+
+    // 3) 用户自己装的字体目录（MiSans 等）
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = Path::new(&local).join("Microsoft").join("Windows").join("Fonts");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut user: Vec<PathBuf> = entries.flatten()
+                .map(|e| e.path())
+                .filter(|p| is_font_file(p))
+                .collect();
+            user.sort();
+            candidates.extend(user);
+        }
+    }
+
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(bytes) = std::fs::read(&path) {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "chinese".to_owned(),
@@ -903,20 +1986,156 @@ fn install_chinese_font(ctx: &egui::Context) {    let candidates = [
     }
 }
 
+fn is_font_file(p: &Path) -> bool {
+    p.extension()
+        .map(|e| {
+            let e = e.to_string_lossy().to_ascii_lowercase();
+            e == "ttf" || e == "ttc" || e == "otf"
+        })
+        .unwrap_or(false)
+}
+
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "-h" || a == "--help") {
-        println!("录播姬 Rust GUI");
-        println!("  --minimized   启动后最小化到任务栏（录制核心照常在后台运行）");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("RS录播姬");
+        println!("  --minimized       启动后最小化到任务栏（录制核心照常在后台运行）");
+        println!("  --dump-settings   读取当前核心的录制设置并回写一遍（排错用，不开窗口）");
+        println!("  --dump-room <号>  读取/回写某个房间的设置（排错用）");
+        println!("  --api <地址>      配合 --dump-settings 指定核心地址");
         println!("环境变量：BLR_CLI_PATH 指定录制核心 CLI 的路径（默认在程序同目录的 cli 文件夹里找）");
         return Ok(());
     }
-    let minimized = std::env::args().any(|a| a == "--minimized");
+
+    // 排错用：不开界面，验证「读设置 -> 打包 -> 回写」这条链路
+    if args.iter().any(|a| a == "--dump-settings") {
+        let mut cfg = App::load_settings();
+        if let Some(i) = args.iter().position(|a| a == "--api") {
+            if let Some(url) = args.get(i + 1) {
+                cfg.base_url = url.clone();
+            }
+        }
+        let user = if cfg.username.is_empty() { None } else { Some(cfg.username.clone()) };
+        let pass = if cfg.password.is_empty() { None } else { Some(cfg.password.clone()) };
+        let client = ApiClient::new(cfg.base_url.clone(), user, pass);
+        let global = match client.get_global_config() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("读取 {} 的设置失败：{e}", cfg.base_url);
+                std::process::exit(1);
+            }
+        };
+        let defaults = client.get_default_config().unwrap_or(Value::Null);
+        let mut items = Vec::new();
+        for field in config::FIELDS {
+            let (enabled, value) = config::read_field(&global, field);
+            let default = config::read_default(&defaults, field);
+            let shown = if enabled && !value.is_null() { value } else { default.clone() };
+            println!(
+                "{}\t覆盖={}\t值={}\t默认={}",
+                field.key, enabled, shown, default
+            );
+            items.push((field.key.to_string(), enabled, shown));
+        }
+        let patch = config::build_patch(&items);
+        println!("PATCH={patch}");
+
+        let template = items
+            .iter()
+            .find(|(key, _, _)| key == TEMPLATE_FIELD)
+            .map(|(_, _, value)| value.as_str().unwrap_or_default().to_string())
+            .unwrap_or_default();
+        match client.generate_file_name(&template) {
+            Ok(check) => println!("模板测试：ok={} 路径={}", check.ok, check.relative),
+            Err(e) => println!("模板测试失败：{e}"),
+        }
+
+        match client.set_global_config(&patch) {
+            Ok(_) => println!("回写成功"),
+            Err(e) => println!("回写失败：{e}"),
+        }
+        return Ok(());
+    }
+
+    // 排错用：验证单个房间设置的「读 -> 打包 -> 回写」
+    if let Some(i) = args.iter().position(|a| a == "--dump-room") {
+        let Some(room_id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
+            eprintln!("用法：--dump-room <房间号> [--api <地址>]");
+            std::process::exit(2);
+        };
+        let mut cfg = App::load_settings();
+        if let Some(j) = args.iter().position(|a| a == "--api") {
+            if let Some(url) = args.get(j + 1) {
+                cfg.base_url = url.clone();
+            }
+        }
+        let user = if cfg.username.is_empty() { None } else { Some(cfg.username.clone()) };
+        let pass = if cfg.password.is_empty() { None } else { Some(cfg.password.clone()) };
+        let client = ApiClient::new(cfg.base_url.clone(), user, pass);
+        let room_cfg = match client.get_room_config(room_id) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("读取房间 {room_id} 的设置失败：{e}");
+                std::process::exit(1);
+            }
+        };
+        let global = client.get_global_config().unwrap_or(Value::Null);
+        let defaults = client.get_default_config().unwrap_or(Value::Null);
+        let mut items = Vec::new();
+        for field in config::room_fields() {
+            let (enabled, value) = config::read_field(&room_cfg, field);
+            let inherited = config::effective_global(&global, &defaults, field);
+            let shown = if enabled && !value.is_null() { value } else { inherited.clone() };
+            println!("{}\t覆盖={}\t值={}\t全局={}", field.key, enabled, shown, inherited);
+            items.push((field.key.to_string(), enabled, shown));
+        }
+        let mut body = config::build_patch(&items);
+        if let Value::Object(map) = &mut body {
+            map.insert(
+                "autoRecord".to_string(),
+                Value::Bool(room_cfg.get("autoRecord").and_then(Value::as_bool).unwrap_or(true)),
+            );
+        }
+        println!("PATCH={body}");
+        match client.set_room_config(room_id, &body) {
+            Ok(_) => println!("回写成功"),
+            Err(e) => println!("回写失败：{e}"),
+        }
+        return Ok(());
+    }
+
+    // 排错用：不开界面，走一遍「添加房间」的请求
+    if let Some(i) = args.iter().position(|a| a == "--add-room") {
+        let Some(room_id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
+            eprintln!("用法：--add-room <房间号> [--api <地址>]");
+            std::process::exit(2);
+        };
+        let mut cfg = App::load_settings();
+        if let Some(j) = args.iter().position(|a| a == "--api") {
+            if let Some(url) = args.get(j + 1) {
+                cfg.base_url = url.clone();
+            }
+        }
+        let client = ApiClient::new(cfg.base_url.clone(), None, None);
+        match client.add_room(room_id, true) {
+            Ok(()) => println!("添加成功：{room_id}"),
+            Err(e) => println!("添加失败：{e}"),
+        }
+        return Ok(());
+    }
+
+    let minimized = args.iter().any(|a| a == "--minimized");
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
-        .with_title("录播姬 Rust GUI");
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+        .with_title("RS录播姬");
+    let options = eframe::NativeOptions {
+        viewport,
+        // 关窗后正常返回，让 App 的 Drop 收尾能跑到
+        run_and_return: true,
+        ..Default::default()
+    };
     eframe::run_native(
-        "录播姬 Rust GUI",
+        "RS录播姬",
         options,
         Box::new(|cc| {
             install_chinese_font(&cc.egui_ctx);
@@ -928,4 +2147,42 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+
+    #[test]
+    fn parse_room_input_variants() {
+        assert_eq!(App::parse_room_input("12345").unwrap(), 12345);
+        assert_eq!(App::parse_room_input(" https://live.bilibili.com/6789?x=1 ").unwrap(), 6789);
+        assert_eq!(App::parse_room_input("https://live.bilibili.com/blanc/123").unwrap(), 123);
+        assert_eq!(App::parse_room_input("https://live.bilibili.com/h5/456").unwrap(), 456);
+        assert_eq!(App::parse_room_input("https://live.bilibili.com/1?room_id=999").unwrap(), 1);
+        assert!(App::parse_room_input("").is_err());
+        assert!(App::parse_room_input("abc").is_err());
+        assert!(App::parse_room_input("https://space.bilibili.com/123").is_err());
+        assert!(App::parse_room_input("0").is_err());
+    }
+
+    #[test]
+    fn theme_mode_is_respected() {
+        // 手动选过深色/浅色后，不再由系统主题决定
+        assert!(super::theme_dark_for("dark"));
+        assert!(!super::theme_dark_for("light"));
+        assert_eq!(super::next_theme_mode(true), "light");
+        assert_eq!(super::next_theme_mode(false), "dark");
+        // 只有 system 才走每 5 秒检查系统主题的分支，手动选定后必须完全停掉
+        assert!(super::follows_system("system"));
+        assert!(super::follows_system(""));
+        assert!(!super::follows_system("light"));
+        assert!(!super::follows_system("dark"));
+        // 设置文件里字段名是 camelCase，旧文件缺这个键时要能落到 system
+        let cfg: super::Config = serde_json::from_str(r#"{"baseUrl":"http://localhost:2356"}"#).unwrap();
+        assert_eq!(cfg.theme_mode, "system");
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"themeMode\":\"system\""));
+    }
 }

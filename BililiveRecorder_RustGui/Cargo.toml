@@ -1,6 +1,6 @@
 [package]
 name = "bililiverecorder-rustgui"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
@@ -21,3 +21,6 @@ strip = true
 [target."cfg(windows)".dependencies]
 winreg = "0.52"
 winapi = { version = "0.3", features = ["winuser", "impl-default"] }
+
+[build-dependencies]
+winresource = "0.1"

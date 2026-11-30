@@ -469,3 +469,21 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.status().map(|_| ()).map_err(|e| format!("打开失败：{e}"))
 }
+
+/// 用系统默认浏览器打开链接（不做本地路径存在性检查）
+pub fn open_url(url: &str) -> Result<(), String> {
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        cmd = Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler").arg(url);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd = Command::new("xdg-open");
+        cmd.arg(url);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.status().map(|_| ()).map_err(|e| format!("打开链接失败：{e}"))
+}
