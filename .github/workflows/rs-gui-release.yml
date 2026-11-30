@@ -1,0 +1,94 @@
+name: RS GUI CI & Release
+
+# 只在 RS（Rust）GUI 相关的分支和 tag 上跑，避免和上游 WPF 的构建互相干扰。
+# 推 rs-v* tag 时会顺带建 Release 并挂上打包好的 zip。
+
+on:
+  push:
+    branches: ["rust-gui-settings", "rust-gui"]
+    tags: ["rs-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rs-gui-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: BililiveRecorder_RustGui
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = (Select-String -Path BililiveRecorder_RustGui/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "Cargo version: $v"
+          if ($env:GITHUB_REF -like 'refs/tags/rs-v*') {
+            $tag = $env:GITHUB_REF -replace '^refs/tags/rs-v', ''
+            Write-Host "Tag version:   $tag"
+            if ($tag -ne $v) {
+              Write-Warning "tag rs-v$tag 与 Cargo.toml 里的 $v 不一致，发布包仍按 $v 命名"
+            }
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 打包（核心 CLI + GUI + 使用说明）
+        id: pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          pwsh -NoProfile -File BililiveRecorder_RustGui/tools/package.ps1 -OutDir $out
+          Get-ChildItem $out -File | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
+          $zip = (Get-ChildItem $out -Filter '*.zip' -File | Select-Object -First 1).FullName
+          if (-not $zip) { throw '打包脚本没有产出 zip' }
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: RS录播姬-${{ steps.ver.outputs.version }}-win64
+          path: ${{ steps.pack.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/rs-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pack.outputs.zip }}
+          name: RS录播姬 v${{ steps.ver.outputs.version }}
+          body: |
+            RS 录播姬（Rust GUI）v${{ steps.ver.outputs.version }}
+
+            解压后双击 `RS录播姬.exe` 即可，录制内核 `BililiveRecorder.Cli` 已打在 `cli\` 目录里，不需要另装 .NET。
+
+            设置、日志与配置文件会自动生成在程序目录的 `data\` 下。
+          generate_release_notes: true
+          fail_on_unmatched_files: true
