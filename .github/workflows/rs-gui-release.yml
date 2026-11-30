@@ -68,7 +68,12 @@ jobs:
           Get-ChildItem $out -File | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
           $zip = (Get-ChildItem $out -Filter '*.zip' -File | Select-Object -First 1).FullName
           if (-not $zip) { throw '打包脚本没有产出 zip' }
+          # Release 附件用纯 ASCII 名：带中文的文件名经过 release 接口会被吃掉汉字
+          $ver = (Select-String -Path BililiveRecorder_RustGui/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $asset = Join-Path $out ("RS-Recorder-{0}-win64.zip" -f $ver)
+          Copy-Item $zip $asset -Force
           "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
@@ -82,7 +87,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/rs-v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.pack.outputs.zip }}
+          files: ${{ steps.pack.outputs.asset }}
           name: RS录播姬 v${{ steps.ver.outputs.version }}
           body: |
             RS 录播姬（Rust GUI）v${{ steps.ver.outputs.version }}
