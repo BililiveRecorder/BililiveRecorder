@@ -17,6 +17,11 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
         [InlineData("2023-06-27T21:08:42", "3.970", "—")]
         [InlineData("2023-06-27T21:08:42+08:00", "", "—")]
         [InlineData("2023-06-27T21:08:42+08:00", "3.970s", "—")]
+        [InlineData("2023-06-27T21:08:42.3139221+08:00", "3970", "2023-06-27T22:14:52.3139221+08:00")]
+        // 小数逗号会让录制、跨区域合并和再次合并的参数多出一到两段。
+        [InlineData("2023-06-27T21:08:42.3139221+08:00", "0,375", "—")]
+        [InlineData("2023-06-27T21:08:42.3139221+08:00", "3970,000", "—")]
+        [InlineData("2023-06-27T21:08:42.3139221+08:00", "25,000,375", "—")]
         public void ShowsBeijingTimeFromRecordingTimeline(string start, string seconds, string expected)
         {
             // 用生成文件内的脚本计算，参数第五项固定，只有录制起点和相对时间参与推算。

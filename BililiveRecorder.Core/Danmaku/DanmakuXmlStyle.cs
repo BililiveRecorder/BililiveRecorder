@@ -17,7 +17,7 @@ namespace BililiveRecorder
                             #dm td:nth-child(3){white-space:nowrap}
                         </style>
                         <h1><a href="https://rec.danmuji.org">mikufans录播姬</a>弹幕XML文件</h1>
-                        <p>本文件不支持在 IE 浏览器里预览，请使用 Chrome Firefox Edge 等浏览器。</p>
+                        <p>预览需要浏览器支持内嵌 XSLT 和 JavaScript。</p>
                         <p>文件用法参考文档 <a href="https://rec.danmuji.org/user/danmaku/">https://rec.danmuji.org/user/danmaku/</a></p>
                         <table>
                             <tr><td>录播姬版本</td><td><z:value-of select="/i/BililiveRecorder/@version"/></td></tr>
@@ -30,7 +30,7 @@ namespace BililiveRecorder
                             <tr><td><a href="#gift">礼物</a></td><td>共<z:value-of select="count(/i/gift)"/>条记录</td></tr>
                         </table>
                         <h2 id="d">弹幕</h2>
-                        <p>出现时刻按录制时间轴推算，包含合并时设置的偏移量，可能与实际发送时刻有差异。</p>
+                        <p>出现时刻按录制时间轴推算，包含合并时设置的偏移量，可能与实际发送时刻有差异。无法推算时显示“—”。</p>
                         <div id="dm"><table>
                             <tr><th>用户名</th><th>出现时间</th><th>出现时刻（北京时间）</th><th>用户ID</th><th>弹幕</th><th>参数</th></tr>
                             <z:for-each select="/i/d">
@@ -72,7 +72,8 @@ namespace BililiveRecorder
                                     const hours = String(Math.floor(seconds / 3600)).padStart(2, '0');
                                     const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
                                     cells[1].textContent = `${hours}:${minutes}:${(seconds % 60).toFixed(3).padStart(6, '0')}`;
-                                    cells[2].textContent = appearanceTime(start, p[0]);
+                                    // 小数逗号会拆开秒数，参数不是八段时不能只凭首段推算时刻。
+                                    cells[2].textContent = p.length === 8 ? appearanceTime(start, p[0]) : '—';
                                 } else {
                                     cells[1].textContent = cells[2].textContent = '—';
                                 }
