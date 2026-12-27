@@ -1,10 +1,10 @@
 using System;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using Jint;
 using Jint.Native;
-using Jint.Native.Array;
 using Jint.Native.Object;
 using Jint.Runtime;
 using Jint.Runtime.Interop;
@@ -87,18 +87,12 @@ treatAsNormalException:
             }
         }
 
-        private static JsObject Run(Engine engine, JsString urlString, ObjectInstance? initObject)
+        internal static (HttpRequestMessage Request, bool ThrowOnRedirect) CreateRequest(
+            Engine engine, string url, ObjectInstance? initObject, HttpClientHandler handler)
         {
-            var handler = new HttpClientHandler
-            {
-                UseCookies = false,
-                UseDefaultCredentials = false,
-                UseProxy = false,
-            };
-
-            var httpClient = new HttpClient(handler);
-            var requestMessage = new HttpRequestMessage(HttpMethod.Get, urlString.ToString());
+            var requestMessage = new HttpRequestMessage(HttpMethod.Get, url);
             var throwOnRedirect = false;
+            MediaTypeHeaderValue? contentType = null;
 
             if (initObject is not null)
             {
@@ -116,7 +110,7 @@ treatAsNormalException:
                             SetRequestBody(engine, requestMessage, value.Value);
                             break;
                         case "headers":
-                            SetRequestHeader(engine, requestMessage, value.Value);
+                            contentType = SetRequestHeaders(engine, requestMessage, value.Value);
                             break;
                         case "method":
                             SetRequestMethod(requestMessage, value.Value);
@@ -164,6 +158,30 @@ treatAsNormalException:
                 }
             }
 
+            // The script can specify headers before the body creates the content.
+            if (contentType is not null)
+            {
+                if (requestMessage.Content is null)
+                    throw new JavaScriptException(engine.Intrinsics.Error, "Content-Type requires a string body.");
+
+                requestMessage.Content.Headers.ContentType = contentType;
+            }
+
+            return (requestMessage, throwOnRedirect);
+        }
+
+        private static JsObject Run(Engine engine, JsString urlString, ObjectInstance? initObject)
+        {
+            var handler = new HttpClientHandler
+            {
+                UseCookies = false,
+                UseDefaultCredentials = false,
+                UseProxy = false,
+            };
+
+            var httpClient = new HttpClient(handler);
+            var (requestMessage, throwOnRedirect) = CreateRequest(engine, urlString.ToString(), initObject, handler);
+
 #pragma warning disable VSTHRD002 // Avoid problematic synchronous waits
             var resp = httpClient.SendAsync(requestMessage).Result;
 
@@ -207,40 +225,49 @@ treatAsNormalException:
             };
         }
 
-        private static void SetRequestHeader(Engine engine, HttpRequestMessage requestMessage, JsValue value)
+        private static MediaTypeHeaderValue? SetRequestHeaders(Engine engine, HttpRequestMessage requestMessage, JsValue value)
         {
             if (value is JsNull or JsUndefined)
-                return;
+                return null;
 
-            if (value is ObjectInstance objectInstance)
+            MediaTypeHeaderValue? contentType = null;
+
+            void SetHeader(string name, string headerValue)
             {
-                foreach (var header in objectInstance.GetOwnProperties())
-                {
-                    var headerName = header.Key.ToString();
-                    var headerValue = header.Value.Value.ToString();
+                if (headerValue.Contains("\r") || headerValue.Contains("\n"))
+                    throw new JavaScriptException(engine.Intrinsics.Error, "Invalid newline in header value.");
 
-                    requestMessage.Headers.Remove(headerName);
-                    requestMessage.Headers.TryAddWithoutValidation(headerName, headerValue);
+                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                {
+                    contentType = MediaTypeHeaderValue.Parse(headerValue);
+                    return;
                 }
+
+                requestMessage.Headers.Remove(name);
+                requestMessage.Headers.TryAddWithoutValidation(name, headerValue);
             }
-            else if (value is JsArray arrayInstance)
+
+            if (value is JsArray arrayInstance)
             {
                 foreach (var item in arrayInstance)
                 {
                     if (item is not JsArray header || header.Length != 2)
                         throw new JavaScriptException(engine.Intrinsics.Error, "The header object must contain exactly two elements.");
 
-                    var headerName = header[0].ToString();
-                    var headerValue = header[1].ToString();
-
-                    requestMessage.Headers.Remove(headerName);
-                    requestMessage.Headers.TryAddWithoutValidation(headerName, headerValue);
+                    SetHeader(header[0].ToString(), header[1].ToString());
                 }
+            }
+            else if (value is ObjectInstance objectInstance)
+            {
+                foreach (var header in objectInstance.GetOwnProperties())
+                    SetHeader(header.Key.ToString(), header.Value.Value.ToString());
             }
             else
             {
                 throw new JavaScriptException(engine.Intrinsics.Error, "Only object or array is supported for 'header'.");
             }
+
+            return contentType;
         }
 
         private static void SetRequestBody(Engine engine, HttpRequestMessage requestMessage, JsValue value)
