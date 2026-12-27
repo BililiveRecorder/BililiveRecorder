@@ -27,7 +27,7 @@
         </ListView.Resources>
         <ListView.View>
             <GridView AllowsColumnReorder="False">
-                <GridViewColumn Header="{l:Loc LogPanel_Header_Timestamp}" DisplayMemberBinding="{Binding Timestamp,StringFormat=HH:mm:ss.ffff}"/>
+                <GridViewColumn Header="{l:Loc LogPanel_Header_Timestamp}" DisplayMemberBinding="{Binding Timestamp, StringFormat='yyyy-MM-dd&#x0a;HH:mm:ss.ffff'}"/>
                 <GridViewColumn Header="{l:Loc LogPanel_Header_Level}">
                     <GridViewColumn.CellTemplate>
                         <DataTemplate>
