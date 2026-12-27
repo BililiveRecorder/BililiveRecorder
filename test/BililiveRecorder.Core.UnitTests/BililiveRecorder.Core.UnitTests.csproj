@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net4.8'" />
     <ProjectReference Include="..\..\BililiveRecorder.Core\BililiveRecorder.Core.csproj" />
   </ItemGroup>
 
